@@ -1,0 +1,17 @@
+{
+  "name": "cat-sudoeste",
+  "main": "_worker.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cat-sudoeste",
+      "database_id": "9dcdc9b6-d5ba-46e8-9646-db0194d45134"
+    }
+  ]
+}
