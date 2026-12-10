@@ -12,7 +12,9 @@ const COOKIE = 'cat_session';
 // ---------------------------------------------------------------------------
 // Esquema do banco (criado automaticamente na configuração inicial)
 // ---------------------------------------------------------------------------
+const SCHEMA_VERSAO = 2;
 const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS meta (chave TEXT PRIMARY KEY, valor TEXT)`,
   `CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -68,7 +70,8 @@ const SCHEMA = [
     updated_by INTEGER REFERENCES users(id),
     deleted_at TEXT,
     deleted_by INTEGER REFERENCES users(id),
-    delete_reason TEXT
+    delete_reason TEXT,
+    versao INTEGER NOT NULL DEFAULT 1
   )`,
   `CREATE INDEX IF NOT EXISTS alunos_turma ON alunos(turma_id, deleted_at)`,
   `CREATE TABLE IF NOT EXISTS aluno_etapas (
@@ -95,9 +98,33 @@ const SCHEMA = [
     action TEXT NOT NULL,
     entity TEXT,
     entity_id INTEGER,
-    details TEXT
+    details TEXT,
+    ip TEXT,
+    dispositivo TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS audit_ts ON audit(id DESC)`,
+  `CREATE INDEX IF NOT EXISTS audit_action ON audit(action, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS arquivos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    aluno_id INTEGER NOT NULL REFERENCES alunos(id),
+    tipo TEXT NOT NULL CHECK (tipo IN ('foto','documento')),
+    bytes INTEGER NOT NULL,
+    largura INTEGER NOT NULL,
+    altura INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    ativo INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_by INTEGER REFERENCES users(id),
+    removed_at TEXT,
+    removed_by INTEGER REFERENCES users(id)
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS arquivo_ativo ON arquivos(aluno_id, tipo) WHERE ativo = 1`,
+  `CREATE TABLE IF NOT EXISTS arquivo_partes (
+    arquivo_id INTEGER NOT NULL REFERENCES arquivos(id),
+    parte INTEGER NOT NULL,
+    dados TEXT NOT NULL,
+    PRIMARY KEY (arquivo_id, parte)
+  )`,
   // Proteções no próprio banco (valem mesmo se alguém mexer direto no D1)
   `CREATE TRIGGER IF NOT EXISTS principal_no_delete BEFORE DELETE ON users
     WHEN OLD.is_principal = 1
@@ -112,6 +139,34 @@ const SCHEMA = [
   `CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
     BEGIN SELECT RAISE(ABORT, 'O registro de atividades não pode ser apagado.'); END`,
 ];
+
+// Colunas acrescentadas depois da v1 (bancos antigos recebem automaticamente)
+const COLUNAS_NOVAS = [
+  ['alunos', 'versao', 'ALTER TABLE alunos ADD COLUMN versao INTEGER NOT NULL DEFAULT 1'],
+  ['audit', 'ip', 'ALTER TABLE audit ADD COLUMN ip TEXT'],
+  ['audit', 'dispositivo', 'ALTER TABLE audit ADD COLUMN dispositivo TEXT'],
+];
+let migrado = false;
+async function migrar(env) {
+  if (migrado) return;
+  try {
+    const v = await env.DB.prepare(`SELECT valor FROM meta WHERE chave = 'schema'`).first();
+    if (v && Number(v.valor) >= SCHEMA_VERSAO) { migrado = true; return; }
+  } catch { /* tabela meta ainda não existe */ }
+  const t = await env.DB.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='users'`).first();
+  if (!t) return; // ainda não configurado: o /setup cria tudo
+  for (const [tab, col, sql] of COLUNAS_NOVAS) {
+    const { results } = await env.DB.prepare(`PRAGMA table_info(${tab})`).all();
+    if (!results.some((r) => r.name === col)) {
+      try { await env.DB.prepare(sql).run(); } catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
+    }
+  }
+  await env.DB.batch([
+    ...SCHEMA.map((s) => env.DB.prepare(s)),
+    env.DB.prepare(`INSERT OR REPLACE INTO meta (chave, valor) VALUES ('schema', ?)`).bind(String(SCHEMA_VERSAO)),
+  ]);
+  migrado = true;
+}
 
 // ---------------------------------------------------------------------------
 // Utilidades
@@ -225,8 +280,8 @@ async function readJson(request) {
 
 async function audit(env, actor, action, entity, entityId, details) {
   await env.DB.prepare(
-    `INSERT INTO audit (user_id, user_name, real_role, operating_role, action, entity, entity_id, details)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO audit (user_id, user_name, real_role, operating_role, action, entity, entity_id, details, ip, dispositivo)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       actor ? actor.id : null,
@@ -236,9 +291,20 @@ async function audit(env, actor, action, entity, entityId, details) {
       action,
       entity || null,
       entityId ?? null,
-      details ? JSON.stringify(details) : null
+      details ? JSON.stringify(details) : null,
+      env._ip || null,
+      env._ua || null
     )
     .run();
+}
+
+function dispositivo(ua) {
+  if (!ua) return null;
+  const so = /Android/.test(ua) ? 'Android' : /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad'
+    : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Outro';
+  const nav = /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera'
+    : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Navegador';
+  return `${so} · ${nav}`;
 }
 
 function minRole(a, b) {
@@ -327,7 +393,10 @@ route('POST', '/setup', { public: true }, async ({ env, body }) => {
   const username = validUsername(body.usuario);
   const name = str(body.nome, { min: 3, max: 100, field: 'Nome' });
   const password = validPassword(body.senha);
-  await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
+  await env.DB.batch([
+    ...SCHEMA.map((s) => env.DB.prepare(s)),
+    env.DB.prepare(`INSERT OR REPLACE INTO meta (chave, valor) VALUES ('schema', ?)`).bind(String(SCHEMA_VERSAO)),
+  ]);
   const ph = await hashPassword(password);
   const user = await env.DB.prepare(
     `INSERT INTO users (username, name, role, is_principal, pass_hash, pass_salt, pass_iter, must_change_password)
@@ -357,6 +426,7 @@ route('POST', '/login', { public: true }, async ({ env, body }) => {
 
   if (!u) {
     await pbkdf2(password || 'x', DUMMY_SALT, PBKDF2_ITER); // tempo de resposta uniforme
+    await audit(env, null, 'login_falhou', 'usuario', null, { usuario: username.slice(0, 40), motivo: 'usuário inexistente' });
     throw generic;
   }
   if (u.locked) throw new HttpError(429, `Muitas tentativas. Tente de novo em até ${LOCK_MINUTES} minutos.`);
@@ -374,9 +444,13 @@ route('POST', '/login', { public: true }, async ({ env, body }) => {
     } else {
       await env.DB.prepare('UPDATE users SET failed_attempts = ? WHERE id = ?').bind(fails, u.id).run();
     }
+    await audit(env, null, 'login_falhou', 'usuario', u.id, { usuario: u.username, motivo: 'senha incorreta' });
     throw generic;
   }
-  if (u.active !== 1) throw new HttpError(403, 'Seu acesso está desativado. Fale com a coordenação.');
+  if (u.active !== 1) {
+    await audit(env, null, 'login_falhou', 'usuario', u.id, { usuario: u.username, motivo: 'acesso encerrado' });
+    throw new HttpError(403, 'Seu acesso está desativado. Fale com a coordenação.');
+  }
 
   await env.DB.batch([
     env.DB.prepare('UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?').bind(u.id),
@@ -388,7 +462,10 @@ route('POST', '/login', { public: true }, async ({ env, body }) => {
 });
 
 route('POST', '/logout', { public: true }, async ({ env, actor }) => {
-  if (actor) await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(actor.tokenHash).run();
+  if (actor) {
+    await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(actor.tokenHash).run();
+    await audit(env, actor, 'logout', 'usuario', actor.id, null);
+  }
   return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie('', 0) });
 });
 
@@ -475,6 +552,9 @@ async function getTurmaAberta(env, turmaId) {
   return t;
 }
 
+const CONFLITO_CADASTRO = () =>
+  new HttpError(409, 'Outra pessoa alterou este cadastro enquanto você editava. A lista foi atualizada; confira e salve de novo.', { conflito: true });
+
 async function getAlunoAtivo(env, id) {
   const a = await env.DB.prepare('SELECT * FROM alunos WHERE id = ?').bind(id).first();
   if (!a) throw new HttpError(404, 'Aluno não encontrado.');
@@ -485,7 +565,7 @@ async function getAlunoAtivo(env, id) {
 route('GET', '/alunos', {}, async ({ env, url }) => {
   const turmaId = intId(url.searchParams.get('turma'));
   const { results: alunos } = await env.DB.prepare(
-    `SELECT a.id, a.nome_completo, a.telefone, a.email, a.observacoes, a.created_at, a.updated_at,
+    `SELECT a.id, a.nome_completo, a.telefone, a.email, a.observacoes, a.created_at, a.updated_at, a.versao,
             uc.name AS criado_por, uu.name AS atualizado_por
        FROM alunos a
        LEFT JOIN users uc ON uc.id = a.created_by
@@ -504,10 +584,21 @@ route('GET', '/alunos', {}, async ({ env, url }) => {
   )
     .bind(turmaId)
     .all();
-  const map = new Map(alunos.map((a) => [a.id, { ...a, etapas: {} }]));
+  const { results: arqs } = await env.DB.prepare(
+    `SELECT f.id, f.aluno_id, f.tipo, f.bytes, f.largura, f.altura, f.created_at, u.name AS por
+       FROM arquivos f JOIN alunos a ON a.id = f.aluno_id LEFT JOIN users u ON u.id = f.created_by
+      WHERE a.turma_id = ? AND a.deleted_at IS NULL AND f.ativo = 1`
+  )
+    .bind(turmaId)
+    .all();
+  const map = new Map(alunos.map((a) => [a.id, { ...a, etapas: {}, arquivos: {} }]));
   for (const e of etapas) {
     const a = map.get(e.aluno_id);
     if (a) a.etapas[e.etapa_id] = { status: e.status, observacao: e.observacao, updated_at: e.updated_at, por: e.por };
+  }
+  for (const f of arqs) {
+    const a = map.get(f.aluno_id);
+    if (a) a.arquivos[f.tipo] = { id: f.id, bytes: f.bytes, largura: f.largura, altura: f.altura, created_at: f.created_at, por: f.por };
   }
   return json({ alunos: [...map.values()] });
 });
@@ -547,15 +638,19 @@ route('PUT', '/alunos/:id', { role: 'M' }, async ({ env, actor, body, p }) => {
     email: str(body.email ?? '', { max: 120, field: 'E-mail' }),
     observacoes: str(body.observacoes ?? '', { max: 2000, field: 'Observações' }),
   };
+  const versao = Number(body.versao);
+  if (versao !== a.versao) throw CONFLITO_CADASTRO();
   const mudancas = {};
   for (const k of Object.keys(novo)) if (novo[k] !== a[k]) mudancas[k] = { de: a[k], para: novo[k] };
   if (!Object.keys(mudancas).length) return json({ ok: true });
-  await env.DB.prepare(
+  const r = await env.DB.prepare(
     `UPDATE alunos SET nome_completo = ?, telefone = ?, email = ?, observacoes = ?,
-            updated_at = datetime('now'), updated_by = ? WHERE id = ?`
+            updated_at = datetime('now'), updated_by = ?, versao = versao + 1
+      WHERE id = ? AND versao = ? AND deleted_at IS NULL`
   )
-    .bind(novo.nome_completo, novo.telefone, novo.email, novo.observacoes, actor.id, id)
+    .bind(novo.nome_completo, novo.telefone, novo.email, novo.observacoes, actor.id, id, versao)
     .run();
+  if (!r.meta.changes) throw CONFLITO_CADASTRO();
   await audit(env, actor, 'aluno_editado', 'aluno', id, mudancas);
   return json({ ok: true });
 });
@@ -576,18 +671,25 @@ route('POST', '/alunos/:id/etapas/:etapa', {}, async ({ env, actor, body, p }) =
   const status = body.status;
   if (!['pendente', 'concluida'].includes(status)) throw new HttpError(400, 'Status inválido.');
   const observacao = str(body.observacao ?? '', { max: 1000, field: 'Observação' });
-  const antes = await env.DB.prepare('SELECT status, observacao FROM aluno_etapas WHERE aluno_id = ? AND etapa_id = ?')
+  const antes = await env.DB.prepare('SELECT status, observacao, updated_at FROM aluno_etapas WHERE aluno_id = ? AND etapa_id = ?')
     .bind(id, etapaId)
     .first();
-  await env.DB.prepare(
+  // Controle de concorrência: só grava se a etapa ainda estiver como a pessoa a viu
+  const vista = body.vista === undefined ? undefined : body.vista || null;
+  if (vista !== undefined && (antes ? antes.updated_at : null) !== vista)
+    throw new HttpError(409, `Outra pessoa acabou de atualizar a etapa "${etapa.nome}" deste aluno. A lista foi atualizada; confira antes de alterar.`, { conflito: true });
+  const r = await env.DB.prepare(
     `INSERT INTO aluno_etapas (aluno_id, etapa_id, status, observacao, updated_at, updated_by)
      VALUES (?, ?, ?, ?, datetime('now'), ?)
      ON CONFLICT (aluno_id, etapa_id) DO UPDATE SET
        status = excluded.status, observacao = excluded.observacao,
-       updated_at = excluded.updated_at, updated_by = excluded.updated_by`
+       updated_at = excluded.updated_at, updated_by = excluded.updated_by
+     WHERE ? IS NULL OR aluno_etapas.updated_at IS ? OR aluno_etapas.updated_at = ?`
   )
-    .bind(id, etapaId, status, observacao, actor.id)
+    .bind(id, etapaId, status, observacao, actor.id, vista === undefined ? null : 1, vista ?? null, vista ?? null)
     .run();
+  if (!r.meta.changes)
+    throw new HttpError(409, `Outra pessoa acabou de atualizar a etapa "${etapa.nome}" deste aluno. A lista foi atualizada; confira antes de alterar.`, { conflito: true });
   await audit(env, actor, 'etapa_atualizada', 'aluno', id, {
     aluno: aluno.nome_completo,
     etapa: etapa.nome,
@@ -777,14 +879,219 @@ route('POST', '/usuarios/:id/senha', { role: 'MP' }, async ({ env, actor, body, 
   return json({ ok: true });
 });
 
+// --- arquivos (foto 3x4 e documento de identidade, padrão Mercurio) ------
+const REGRAS_ARQUIVO = {
+  foto: { etapa: 4, nome: 'Foto 3x4', minW: 600, minH: 800, maxW: 1200, maxH: 1600, proporcao: 0.75 },
+  documento: { etapa: 2, nome: 'Documento de identidade', minW: 600, minH: 800, maxW: 1800, maxH: 2400 },
+};
+const MIN_BYTES = 50 * 1024; // 50 KB
+const MAX_BYTES = 500 * 1000; // 500 KB (vale tanto para 1000 quanto para 1024)
+const PARTE = 60000; // bytes por linha no banco
+
+function jpegInfo(u8) {
+  if (u8.length < 4 || u8[0] !== 0xff || u8[1] !== 0xd8) return null;
+  let i = 2;
+  let dens = null;
+  while (i + 4 < u8.length) {
+    if (u8[i] !== 0xff) return null;
+    const m = u8[i + 1];
+    if (m === 0xff) { i++; continue; }
+    if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+    const len = (u8[i + 2] << 8) | u8[i + 3];
+    if (m === 0xe0 && len >= 16 && u8[i + 4] === 0x4a && u8[i + 5] === 0x46 && u8[i + 6] === 0x49 && u8[i + 7] === 0x46 && u8[i + 8] === 0) {
+      dens = { unidade: u8[i + 11], x: (u8[i + 12] << 8) | u8[i + 13], y: (u8[i + 14] << 8) | u8[i + 15] };
+    }
+    if ((m >= 0xc0 && m <= 0xcf) && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      return { altura: (u8[i + 5] << 8) | u8[i + 6], largura: (u8[i + 7] << 8) | u8[i + 8], dens };
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
+function validarJpeg(u8, tipo) {
+  const r = REGRAS_ARQUIVO[tipo];
+  const kb = (n) => Math.round(n / 1024);
+  if (u8.length < MIN_BYTES) throw new HttpError(400, `Arquivo pequeno demais (${kb(u8.length)} KB). O mínimo é 50 KB.`);
+  if (u8.length > MAX_BYTES) throw new HttpError(400, `Arquivo grande demais (${kb(u8.length)} KB). O máximo é 500 KB.`);
+  const info = jpegInfo(u8);
+  if (!info) throw new HttpError(400, 'O arquivo precisa ser uma imagem JPG.');
+  const { largura: w, altura: h, dens } = info;
+  if (w < r.minW || h < r.minH) throw new HttpError(400, `Imagem com ${w}×${h} px: o mínimo é ${r.minW}×${r.minH}.`);
+  if (w > r.maxW || h > r.maxH) throw new HttpError(400, `Imagem com ${w}×${h} px: o máximo é ${r.maxW}×${r.maxH}.`);
+  if (r.proporcao && Math.abs(w / h - r.proporcao) > 0.02) throw new HttpError(400, 'A foto precisa estar no formato 3x4 (largura = 75% da altura).');
+  if (dens) {
+    const dpi = dens.unidade === 1 ? Math.max(dens.x, dens.y) : dens.unidade === 2 ? Math.max(dens.x, dens.y) * 2.54 : 0;
+    if (dpi > 300.5) throw new HttpError(400, `Resolução de ${Math.round(dpi)} dpi: o máximo é 300 dpi.`);
+  }
+  return info;
+}
+
+function toBase64(u8) {
+  let bin = '';
+  for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+  return btoa(bin);
+}
+function fromBase64(b64) {
+  const bin = atob(b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
+async function podeArquivo(env, actor, tipo) {
+  if (RANK[actor.perfil] >= RANK.M) return true;
+  return !!(await env.DB.prepare('SELECT 1 FROM user_etapas WHERE user_id = ? AND etapa_id = ?')
+    .bind(actor.id, REGRAS_ARQUIVO[tipo].etapa)
+    .first());
+}
+
+route('POST', '/alunos/:id/arquivos/:tipo', { raw: true }, async ({ env, actor, body, p }) => {
+  const id = intId(p.id);
+  const tipo = p.tipo;
+  const regra = REGRAS_ARQUIVO[tipo];
+  if (!regra) throw new HttpError(400, 'Tipo de arquivo inválido.');
+  const aluno = await getAlunoAtivo(env, id);
+  await getTurmaAberta(env, aluno.turma_id);
+  if (!(await podeArquivo(env, actor, tipo)))
+    throw new HttpError(403, `Você não é responsável pela etapa de ${tipo === 'foto' ? 'foto' : 'documentos'}.`);
+  const u8 = new Uint8Array(body);
+  const info = validarJpeg(u8, tipo);
+  const hash = toHex(await crypto.subtle.digest('SHA-256', u8));
+
+  const anterior = await env.DB.prepare('SELECT id FROM arquivos WHERE aluno_id = ? AND tipo = ? AND ativo = 1')
+    .bind(id, tipo)
+    .first();
+  const stmts = [];
+  if (anterior) {
+    stmts.push(
+      env.DB.prepare(`UPDATE arquivos SET ativo = 0, removed_at = datetime('now'), removed_by = ? WHERE id = ?`).bind(actor.id, anterior.id),
+      env.DB.prepare('DELETE FROM arquivo_partes WHERE arquivo_id = ?').bind(anterior.id)
+    );
+  }
+  stmts.push(
+    env.DB.prepare(
+      'INSERT INTO arquivos (aluno_id, tipo, bytes, largura, altura, sha256, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).bind(id, tipo, u8.length, info.largura, info.altura, hash, actor.id)
+  );
+  const novoId = `(SELECT id FROM arquivos WHERE aluno_id = ? AND tipo = ? AND ativo = 1)`;
+  for (let i = 0, n = 0; i < u8.length; i += PARTE, n++) {
+    stmts.push(
+      env.DB.prepare(`INSERT INTO arquivo_partes (arquivo_id, parte, dados) VALUES (${novoId}, ?, ?)`)
+        .bind(id, tipo, n, toBase64(u8.subarray(i, i + PARTE)))
+    );
+  }
+  // Enviar o arquivo conclui a etapa correspondente
+  stmts.push(
+    env.DB.prepare(
+      `INSERT INTO aluno_etapas (aluno_id, etapa_id, status, updated_at, updated_by)
+       VALUES (?, ?, 'concluida', datetime('now'), ?)
+       ON CONFLICT (aluno_id, etapa_id) DO UPDATE SET status = 'concluida', updated_at = excluded.updated_at, updated_by = excluded.updated_by`
+    ).bind(id, regra.etapa, actor.id)
+  );
+  await env.DB.batch(stmts); // tudo ou nada
+  await audit(env, actor, 'arquivo_enviado', 'aluno', id, {
+    aluno: aluno.nome_completo, tipo, largura: info.largura, altura: info.altura, kb: Math.round(u8.length / 1024), substituiu: !!anterior,
+  });
+  return json({ ok: true });
+});
+
+async function lerArquivo(env, actor, arquivoId) {
+  const f = await env.DB.prepare(
+    `SELECT f.*, a.nome_completo, a.turma_id FROM arquivos f JOIN alunos a ON a.id = f.aluno_id WHERE f.id = ? AND f.ativo = 1`
+  )
+    .bind(arquivoId)
+    .first();
+  if (!f) throw new HttpError(404, 'Arquivo não encontrado.');
+  if (f.tipo === 'documento' && !(await podeArquivo(env, actor, 'documento')))
+    throw new HttpError(403, 'Você não tem acesso aos documentos pessoais.');
+  const { results } = await env.DB.prepare('SELECT dados FROM arquivo_partes WHERE arquivo_id = ? ORDER BY parte')
+    .bind(arquivoId)
+    .all();
+  const partes = results.map((r) => fromBase64(r.dados));
+  const u8 = new Uint8Array(partes.reduce((n, x) => n + x.length, 0));
+  let o = 0;
+  for (const x of partes) { u8.set(x, o); o += x.length; }
+  return { f, u8 };
+}
+
+function nomeArquivo(f) {
+  const base = f.nome_completo.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9 ]/g, '').trim().replace(/\s+/g, '_').toUpperCase();
+  return `${base}_${f.tipo === 'foto' ? 'FOTO' : 'DOCUMENTO'}.jpg`;
+}
+
+route('GET', '/arquivos/:id', {}, async ({ env, actor, p, url }) => {
+  const { f, u8 } = await lerArquivo(env, actor, intId(p.id));
+  const baixar = url.searchParams.get('baixar') === '1';
+  if (f.tipo === 'documento' && url.searchParams.get('lote') !== '1')
+    await audit(env, actor, 'arquivo_visualizado', 'aluno', f.aluno_id, { aluno: f.nome_completo, tipo: f.tipo });
+  return new Response(u8, {
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'Content-Length': String(u8.length),
+      'Cache-Control': 'private, no-store',
+      'Content-Disposition': `${baixar ? 'attachment' : 'inline'}; filename="${nomeArquivo(f)}"`,
+    },
+  });
+});
+
+route('POST', '/arquivos/:id/remover', { role: 'M' }, async ({ env, actor, p }) => {
+  const id = intId(p.id);
+  const f = await env.DB.prepare(
+    'SELECT f.id, f.tipo, f.aluno_id, a.nome_completo, a.turma_id FROM arquivos f JOIN alunos a ON a.id = f.aluno_id WHERE f.id = ? AND f.ativo = 1'
+  )
+    .bind(id)
+    .first();
+  if (!f) throw new HttpError(404, 'Arquivo não encontrado.');
+  await getTurmaAberta(env, f.turma_id);
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE arquivos SET ativo = 0, removed_at = datetime('now'), removed_by = ? WHERE id = ?`).bind(actor.id, id),
+    env.DB.prepare('DELETE FROM arquivo_partes WHERE arquivo_id = ?').bind(id),
+    env.DB.prepare(
+      `UPDATE aluno_etapas SET status = 'pendente', updated_at = datetime('now'), updated_by = ? WHERE aluno_id = ? AND etapa_id = ?`
+    ).bind(actor.id, f.aluno_id, REGRAS_ARQUIVO[f.tipo].etapa),
+  ]);
+  await audit(env, actor, 'arquivo_removido', 'aluno', f.aluno_id, { aluno: f.nome_completo, tipo: f.tipo });
+  return json({ ok: true });
+});
+
+// Lista para baixar tudo de uma vez (Master ou superior); registra um único evento
+route('POST', '/arquivos/lote', { role: 'M' }, async ({ env, actor, body }) => {
+  const turmaId = intId(body.turma);
+  const t = await env.DB.prepare('SELECT id, nome FROM turmas WHERE id = ?').bind(turmaId).first();
+  if (!t) throw new HttpError(404, 'Turma não encontrada.');
+  const { results } = await env.DB.prepare(
+    `SELECT f.id, f.tipo, f.bytes, a.nome_completo FROM arquivos f JOIN alunos a ON a.id = f.aluno_id
+      WHERE a.turma_id = ? AND a.deleted_at IS NULL AND f.ativo = 1 ORDER BY a.nome_completo COLLATE NOCASE, f.tipo`
+  )
+    .bind(turmaId)
+    .all();
+  await audit(env, actor, 'arquivos_baixados', 'turma', turmaId, {
+    turma: t.nome,
+    fotos: results.filter((r) => r.tipo === 'foto').length,
+    documentos: results.filter((r) => r.tipo === 'documento').length,
+  });
+  return json({ turma: t.nome, arquivos: results.map((r) => ({ id: r.id, tipo: r.tipo, bytes: r.bytes, nome: nomeArquivo(r) })) });
+});
+
 // --- auditoria -------------------------------------------------------------
+const GRUPOS_AUDITORIA = {
+  acessos: ['login', 'login_falhou', 'login_bloqueado', 'logout', 'senha_alterada', 'troca_perfil'],
+  alunos: ['aluno_cadastrado', 'aluno_editado', 'etapa_atualizada', 'aluno_excluido', 'aluno_restaurado'],
+  arquivos: ['arquivo_enviado', 'arquivo_removido', 'arquivo_visualizado', 'arquivos_baixados'],
+  gestao: ['sistema_configurado', 'usuario_criado', 'perfil_alterado', 'responsabilidades_alteradas',
+    'acesso_encerrado', 'acesso_reativado', 'senha_redefinida', 'turma_criada', 'turma_encerrada', 'turma_reaberta'],
+};
+
 route('GET', '/auditoria', { role: 'M' }, async ({ env, url }) => {
   const antes = Number(url.searchParams.get('antes')) || 2 ** 53 - 1;
+  const grupo = GRUPOS_AUDITORIA[url.searchParams.get('tipo')];
+  const filtro = grupo ? `AND action IN (${grupo.map(() => '?').join(',')})` : '';
   const { results } = await env.DB.prepare(
-    `SELECT id, ts, user_id, user_name, real_role, operating_role, action, entity, entity_id, details
-       FROM audit WHERE id < ? ORDER BY id DESC LIMIT 100`
+    `SELECT id, ts, user_id, user_name, real_role, operating_role, action, entity, entity_id, details, ip, dispositivo
+       FROM audit WHERE id < ? ${filtro} ORDER BY id DESC LIMIT 100`
   )
-    .bind(antes)
+    .bind(antes, ...(grupo || []))
     .all();
   return json({
     registros: results.map((r) => ({ ...r, details: r.details ? JSON.parse(r.details) : null })),
@@ -794,8 +1101,11 @@ route('GET', '/auditoria', { role: 'M' }, async ({ env, url }) => {
 // ---------------------------------------------------------------------------
 // Despacho
 // ---------------------------------------------------------------------------
-async function handle({ request, env, params }) {
+async function handle({ request, env: baseEnv, params }) {
+  let env = baseEnv;
   if (!env.DB) throw new HttpError(500, 'Banco de dados não configurado: crie o vínculo D1 com o nome DB.');
+  await migrar(env);
+  env = { ...env, _ip: request.headers.get('CF-Connecting-IP') || null, _ua: dispositivo(request.headers.get('User-Agent')) };
   const url = new URL(request.url);
   const path = '/' + [].concat(params.path || []).join('/');
   const method = request.method;
@@ -818,7 +1128,14 @@ async function handle({ request, env, params }) {
   }
   if (!match) throw new HttpError(methodMismatch ? 405 : 404, 'Rota não encontrada.');
 
-  const body = method === 'GET' ? {} : await readJson(request);
+  let body;
+  if (method === 'GET') body = {};
+  else if (match.r.raw) {
+    const len = Number(request.headers.get('Content-Length') || 0);
+    if (len > MAX_BYTES + 1000) throw new HttpError(413, 'Arquivo grande demais (máximo 500 KB).');
+    body = await request.arrayBuffer();
+    if (body.byteLength > MAX_BYTES + 1000) throw new HttpError(413, 'Arquivo grande demais (máximo 500 KB).');
+  } else body = await readJson(request);
   const setup = match.r.public && (path === '/status' || path === '/setup');
   const actor = setup ? null : (await needsSetup(env)) ? null : await loadSession(request, env);
 
@@ -851,7 +1168,7 @@ const SECURITY_HEADERS = {
   'Referrer-Policy': 'same-origin',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 const BLOQUEADOS = ['/_worker.js', '/README.md', '/readme.md'];
 
